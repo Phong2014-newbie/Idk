@@ -411,5 +411,443 @@ jobs:
             --title "ColorOS $GITHUB_RUN_NUMBER" \
             --notes "tvOS Launcher (Apache-2.0) + hiệu ứng ColorOS"
 
+name: Build tvOS ColorOS
 
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/**"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Tải mã nguồn launcher
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 https://github.com/techgenius1/tvOS-Launcher 0a34db2beb0d2528d6aa6fb2f6b99c9fc66e70a5
+          git -C src checkout -q FETCH_HEAD
+      - name: Thêm hiệu ứng ColorOS
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+
+          JAVA = r'''package com.techgenius.tvoslauncher;
+
+          import android.animation.Animator;
+          import android.animation.AnimatorListenerAdapter;
+          import android.animation.ValueAnimator;
+          import android.app.Activity;
+          import android.content.pm.PackageManager;
+          import android.graphics.Rect;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.animation.PathInterpolator;
+          import android.widget.FrameLayout;
+          import android.widget.ImageView;
+
+          /**
+           * Hiệu ứng kiểu ColorOS, bản nhẹ cho TV yếu: mỗi khung hình chỉ dịch chuyển và co giãn
+           * hai view, không vẽ lại và không đụng tới màn hình chính.
+           */
+          final class ColorOsTransition {
+              private static final long OPEN_MS = 260;
+              private static final long CLOSE_MS = 300;
+              private static final long START_APP_AT_MS = 240;
+              private static final long CLOSE_WAIT_MS = 450;   // chờ hệ thống đóng app xong rồi mới thu thẻ
+
+              private static Rect savedTile;    // vẫn còn khi Android tạo lại màn hình launcher
+              private static String savedPkg;
+              private boolean closing;
+
+              private final Activity activity;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final Rect from = new Rect();
+              private View card;
+              private ImageView art;
+              private ValueAnimator anim;
+              private Runnable pendingStart;
+              private boolean launched;
+              private boolean stopped;
+              private int screenW;
+              private int screenH;
+              private int artW;
+              private int artH;
+
+              ColorOsTransition(Activity activity) {
+                  this.activity = activity;
+              }
+
+              void open(View tile, String pkg, final Runnable startApp) {
+                  if (pendingStart != null || launched) return;   // chống bấm hai lần
+                  reset();
+                  ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
+                  screenW = decor.getWidth();
+                  screenH = decor.getHeight();
+                  if (screenW == 0 || screenH == 0) {
+                      startApp.run();
+                      return;
+                  }
+                  if (tile != null && tile.getWidth() > 0 && tile.isAttachedToWindow()) {
+                      int[] at = new int[2];
+                      tile.getLocationInWindow(at);
+                      from.set(at[0], at[1],
+                              at[0] + Math.round(tile.getWidth() * tile.getScaleX()),
+                              at[1] + Math.round(tile.getHeight() * tile.getScaleY()));
+                  } else {
+                      from.set(screenW * 2 / 5, screenH * 2 / 5, screenW * 3 / 5, screenH * 3 / 5);
+                  }
+                  savedTile = new Rect(from);
+                  savedPkg = pkg;
+                  build(pkg);
+
+                  frame(0f);
+                  final View current = card;
+                  current.postOnAnimation(new Runnable() {
+                      @Override public void run() {
+                          if (card == current) {
+                              animate(0f, 1f, OPEN_MS, new PathInterpolator(0.3f, 0f, 0.1f, 1f), null);
+                          }
+                      }
+                  });
+                  pendingStart = new Runnable() {
+                      @Override public void run() {
+                          pendingStart = null;
+                          launched = true;
+                          // Nếu app không che launcher (lỗi, cửa sổ trong suốt) thì tự gỡ thẻ.
+                          handler.postDelayed(new Runnable() {
+                              @Override public void run() {
+                                  if (!stopped && activity.hasWindowFocus()) reset();
+                              }
+                          }, 3000);
+                          startApp.run();
+                      }
+                  };
+                  handler.postDelayed(pendingStart, START_APP_AT_MS);
+              }
+
+              void onStop() {
+                  stopped = true;
+                  if (pendingStart != null || closing) {
+                      reset();
+                  } else if (launched) {
+                      stopAnimator();
+                      frame(1f);
+                  }
+              }
+
+              void onResume() {
+                  if (pendingStart != null || closing) return;
+                  if (card == null) {
+                      if (savedTile == null) return;
+                      // Launcher bị huỷ lúc đang ở trong app: dựng lại thẻ
+                      screenW = activity.getResources().getDisplayMetrics().widthPixels;
+                      screenH = activity.getResources().getDisplayMetrics().heightPixels;
+                      from.set(savedTile);
+                      build(savedPkg);
+                      launched = true;
+                      stopped = true;
+                  }
+                  if (!launched || !stopped) {
+                      reset();
+                      return;
+                  }
+                  launched = false;
+                  closing = true;
+                  handler.removeCallbacksAndMessages(null);
+                  frame(1f);
+                  final View current = card;
+                  final Runnable shrink = new Runnable() {
+                      @Override public void run() {
+                          animate(1f, 0f, CLOSE_MS, new PathInterpolator(0.2f, 0f, 0f, 1f), new Runnable() {
+                              @Override public void run() {
+                                  reset();
+                              }
+                          });
+                      }
+                  };
+                  // Đợi khung hình đầu tiên được vẽ rồi mới đếm giờ
+                  current.postOnAnimation(new Runnable() {
+                      @Override public void run() {
+                          if (card == current) handler.postDelayed(shrink, CLOSE_WAIT_MS);
+                      }
+                  });
+              }
+
+              private void build(String pkg) {
+                  ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
+                  artW = screenW / 4;
+                  artH = screenW * 9 / 64;
+                  GradientDrawable shape = new GradientDrawable();
+                  shape.setColor(0xFF15161A);
+                  shape.setCornerRadius(24f * activity.getResources().getDisplayMetrics().density);
+                  card = new View(activity) {
+                      @Override public boolean hasOverlappingRendering() {
+                          return false;
+                      }
+                  };
+                  card.setBackground(shape);
+                  art = new ImageView(activity) {
+                      @Override public boolean hasOverlappingRendering() {
+                          return false;
+                      }
+                  };
+                  art.setImageDrawable(loadArt(pkg));
+                  art.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                  decor.addView(card, new FrameLayout.LayoutParams(screenW, screenH, Gravity.TOP | Gravity.LEFT));
+                  decor.addView(art, new FrameLayout.LayoutParams(artW, artH, Gravity.TOP | Gravity.LEFT));
+              }
+
+              void cancelPending() {
+                  if (pendingStart != null) reset();
+              }
+
+              void reset() {
+                  handler.removeCallbacksAndMessages(null);
+                  pendingStart = null;
+                  launched = false;
+                  stopped = false;
+                  closing = false;
+                  savedTile = null;
+                  savedPkg = null;
+                  stopAnimator();
+                  if (card != null) {
+                      ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
+                      decor.removeView(card);
+                      decor.removeView(art);
+                      card = null;
+                      art = null;
+                  }
+              }
+
+              /** p = 0: nằm đúng ô app; p = 1: phủ toàn màn hình. */
+              private void frame(float p) {
+                  if (card == null) return;
+                  float width = from.width() + (screenW - from.width()) * p;
+                  float height = from.height() + (screenH - from.height()) * p;
+                  float left = from.left * (1 - p);
+                  float top = from.top * (1 - p);
+                  float sx = width / screenW;
+                  float sy = height / screenH;
+                  float alpha = Math.min(1f, p / 0.2f);
+                  card.setPivotX(0);
+                  card.setPivotY(0);
+                  card.setTranslationX(left);
+                  card.setTranslationY(top);
+                  card.setScaleX(sx);
+                  card.setScaleY(sy);
+                  card.setAlpha(alpha);
+                  float s = Math.min(sx, sy);
+                  art.setPivotX(0);
+                  art.setPivotY(0);
+                  art.setScaleX(s);
+                  art.setScaleY(s);
+                  art.setTranslationX(left + (width - artW * s) / 2f);
+                  art.setTranslationY(top + (height - artH * s) / 2f);
+                  art.setAlpha(alpha);
+              }
+
+              private void animate(float a, float b, long ms, PathInterpolator ease, final Runnable end) {
+                  stopAnimator();
+                  anim = ValueAnimator.ofFloat(a, b);
+                  anim.setDuration(ms);
+                  anim.setInterpolator(ease);
+                  anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                      @Override public void onAnimationUpdate(ValueAnimator va) {
+                          frame((Float) va.getAnimatedValue());
+                      }
+                  });
+                  if (end != null) {
+                      anim.addListener(new AnimatorListenerAdapter() {
+                          @Override public void onAnimationEnd(Animator animation) {
+                              end.run();
+                          }
+                      });
+                  }
+                  anim.start();
+              }
+
+              private void stopAnimator() {
+                  if (anim == null) return;
+                  ValueAnimator old = anim;
+                  anim = null;
+                  old.removeAllListeners();
+                  old.removeAllUpdateListeners();
+                  old.cancel();
+              }
+
+              private Drawable loadArt(String pkg) {
+                  PackageManager pm = activity.getPackageManager();
+                  try {
+                      Drawable banner = pm.getApplicationBanner(pkg);
+                      return banner != null ? banner : pm.getApplicationIcon(pkg);
+                  } catch (PackageManager.NameNotFoundException e) {
+                      return null;
+                  }
+              }
+          }
+          '''
+
+          PATCHES = [
+              ("    View launchDimView;\n",
+               "    View launchDimView;\n    final ColorOsTransition colorOs = new ColorOsTransition(this);\n"),
+              ("        try {\n"
+               "            showLaunchDim();\n"
+               "            startActivity(a.launch);\n"
+               "            overridePendingTransition(R.anim.app_open_enter, R.anim.app_open_exit);\n"
+               "            final String pkg = a.pkg;\n"
+               "            lastLaunchedPkg = pkg;\n"
+               "            io.execute(() -> noteLaunched(pkg));\n"
+               "        } catch (ActivityNotFoundException | SecurityException e) {\n"
+               "            clearLaunchDim();\n",
+               "        prepareForAppLaunch();\n"
+               "        colorOs.open(tile, a.pkg, () -> startColorOsLaunch(a));\n"
+               "    }\n"
+               "\n"
+               "    private void startColorOsLaunch(AppEntry a) {\n"
+               "        try {\n"
+               "            startActivity(a.launch);\n"
+               "            overridePendingTransition(R.anim.app_open_enter, R.anim.app_open_exit);\n"
+               "            final String pkg = a.pkg;\n"
+               "            lastLaunchedPkg = pkg;\n"
+               "            io.execute(() -> noteLaunched(pkg));\n"
+               "        } catch (ActivityNotFoundException | SecurityException e) {\n"
+               "            colorOs.reset();\n"
+               "            clearLaunchDim();\n"),
+              ("        clearLaunchDim();\n        boolean resumedFromBackground",
+               "        clearLaunchDim();\n        colorOs.onResume();\n        boolean resumedFromBackground"),
+              ("        super.onStop();\n        wasStopped = true;\n",
+               "        super.onStop();\n        wasStopped = true;\n        colorOs.onStop();\n"),
+              ("        super.onNewIntent(intent);\n        if (intent.hasExtra(\"dock_scale\"))",
+               "        super.onNewIntent(intent);\n        colorOs.cancelPending();\n        if (intent.hasExtra(\"dock_scale\"))"),
+          ]
+
+          folder = Path("src/src/com/techgenius/tvoslauncher")
+          main = folder / "MainActivity.java"
+          code = main.read_text(encoding="utf-8")
+          for old, new in PATCHES:
+              if code.count(old) != 1:
+                  sys.exit("Không vá được: " + old)
+              code = code.replace(old, new)
+          main.write_text(code, encoding="utf-8")
+          (folder / "ColorOsTransition.java").write_text(JAVA, encoding="utf-8")
+          print("Đã thêm hiệu ứng ColorOS")
+          PY
+      - name: Thêm hiệu ứng chuyển màn hình
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def sub(f, old, new):
+              p = Path(f); s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, "Không vá được: " + old
+              p.write_text(s.replace(old, new), encoding="utf-8")
+
+          def anim(name, ms, a0, a1, s0=1, s1=1):
+              Path(f"src/res/anim/{name}.xml").write_text(f'''<set xmlns:android="http://schemas.android.com/apk/res/android"
+              android:interpolator="@android:interpolator/decelerate_cubic" android:duration="{ms}">
+              <alpha android:fromAlpha="{a0}" android:toAlpha="{a1}" />
+              <scale android:fromXScale="{s0}" android:toXScale="{s1}" android:fromYScale="{s0}" android:toYScale="{s1}"
+                  android:pivotX="50%" android:pivotY="50%" />
+          </set>
+          ''', encoding="utf-8")
+          anim("tab_in", 260, 0, 1, 0.92, 1)
+          anim("tab_out", 200, 1, 0, 1, 0.92)
+          anim("tab_hold", 260, 1, 1)
+
+          items = {"activityOpenEnter": "tab_in", "activityOpenExit": "tab_hold",
+                   "activityCloseEnter": "tab_hold", "activityCloseExit": "tab_out",
+                   "windowEnter": "tab_in", "windowExit": "tab_out"}
+          rows = "".join(f'<item name="android:{k}Animation">@anim/{v}</item>\n' for k, v in items.items())
+          Path("src/res/values/tab_styles.xml").write_text(f'''<resources>
+          <style name="TabAnim" parent="@android:style/Animation.Activity">
+          {rows}</style>
+          <style name="SettingsTheme" parent="HomeTheme">
+          <item name="android:windowAnimationStyle">@style/TabAnim</item>
+          </style>
+          </resources>
+          ''', encoding="utf-8")
+
+          sub("src/AndroidManifest.xml", 'android:name=".SettingsActivity"\n',
+              'android:name=".SettingsActivity"\n            android:theme="@style/SettingsTheme"\n')
+
+          J = "src/src/com/techgenius/tvoslauncher/"
+          sub(J + "HomeDashboard.java", "d.requestWindowFeature(Window.FEATURE_NO_TITLE);\n",
+              "d.requestWindowFeature(Window.FEATURE_NO_TITLE);\n        if (d.getWindow() != null) d.getWindow().setWindowAnimations(R.style.TabAnim);\n")
+
+          M = J + "MainActivity.java"
+          sub(M, """releaseSearch();
+                  root.removeView(old);
+                  releaseOverlayTreeResources(old);
+              }
+          """, """{
+                      releaseSearch();
+                      root.removeView(old);
+                      releaseOverlayTreeResources(old);
+                      return;
+                  }
+                  finishClosing();
+                  closingLayer = old;
+                  old.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+                  old.clearFocus();
+                  if (old.getChildCount() > 0) {
+                      old.getChildAt(old.getChildCount() - 1).animate().scaleX(0.92f).scaleY(0.92f).setDuration(200).start();
+                  }
+                  old.animate().alpha(0f).setDuration(200).withLayer().withEndAction(this::finishClosing).start();
+              }
+
+              private FrameLayout closingLayer;
+
+              void finishClosing() {
+                  FrameLayout v = closingLayer;
+                  if (v == null) return;
+                  closingLayer = null;
+                  v.animate().cancel();
+                  root.removeView(v);
+                  releaseOverlayTreeResources(v);
+              }
+          """)
+          sub(M, "void addBlurredBackdrop(FrameLayout layer, int dim) {\n",
+              "void addBlurredBackdrop(FrameLayout layer, int dim) {\n        finishClosing();   // không chụp dính bảng đang đóng\n")
+          print("Đã thêm hiệu ứng chuyển màn hình")
+          PY
+      - name: Build APK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" "platforms;android-34" > /dev/null
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          cd src
+          bash build.sh
+      - name: Đóng gói
+        run: |
+          mkdir out
+          cp src/build/tvos-home.apk out/tvos-coloros.apk
+          cat > out/cai-tv.sh <<'SH'
+          #!/bin/bash
+          # Chạy trong Termux:  bash cai-tv.sh IP_TV           (cài và tắt màn hình chính gốc)
+          #                     bash cai-tv.sh IP_TV restore   (bật lại màn hình chính gốc)
+          REPO="@@REPO@@"
+          PKG=com.techgenius.tvoslauncher
+          STOCK="com.google.android.apps.tv.launcherx com.google.android.tungsten.setupwraith com.google.android.tvlauncher com.google.android.leanbacklauncher"
+          APK="$HOME/tvos-coloros.apk"
+
+          die() { echo "[LỖI] $*" >&2; exit 1; }
+          [ -n "$1" ] || die "Cách dùng: bash cai-tv.sh IP_TV [restore]"
+          command -v adb >/dev/null || pkg install -y android-tools || die "Không cài được adb"
+
+          TV="$1"; case "$TV" in *:*) ;; *) TV="$TV:5555" ;; esac
+          adb connect "$TV"
+          read -r -p "Nếu TV hỏi 'Cho phép gỡ lỗi?', chọn Cho phép rồi nhấn Enter..." _
+          [ "$(adb -s "$TV" get-state 2>/dev/null)" = device ] || die "Chưa kết nối được TV. Kiểm tra IP và Gỡ lỗi qua mạng."
+
+          t() { adb -s "$TV" shell "$@" </dev/null | tr -d '\r'; }
+          has() 
+          
           
