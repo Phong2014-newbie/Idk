@@ -50,7 +50,11 @@ jobs:
               private static final long OPEN_MS = 260;
               private static final long CLOSE_MS = 300;
               private static final long START_APP_AT_MS = 240;
-              private static final long CLOSE_WAIT_MS = 120;   // chờ launcher vẽ xong rồi mới thu thẻ
+              private static final long CLOSE_WAIT_MS = 450;   // chờ hệ thống đóng app xong rồi mới thu thẻ
+
+              private static Rect savedTile;    // vẫn còn khi Android tạo lại màn hình launcher
+              private static String savedPkg;
+              private boolean closing;
 
               private final Activity activity;
               private final Handler handler = new Handler(Looper.getMainLooper());
@@ -89,9 +93,87 @@ jobs:
                   } else {
                       from.set(screenW * 2 / 5, screenH * 2 / 5, screenW * 3 / 5, screenH * 3 / 5);
                   }
+                  savedTile = new Rect(from);
+                  savedPkg = pkg;
+                  build(pkg);
+
+                  frame(0f);
+                  final View current = card;
+                  current.postOnAnimation(new Runnable() {
+                      @Override public void run() {
+                          if (card == current) {
+                              animate(0f, 1f, OPEN_MS, new PathInterpolator(0.3f, 0f, 0.1f, 1f), null);
+                          }
+                      }
+                  });
+                  pendingStart = new Runnable() {
+                      @Override public void run() {
+                          pendingStart = null;
+                          launched = true;
+                          // Nếu app không che launcher (lỗi, cửa sổ trong suốt) thì tự gỡ thẻ.
+                          handler.postDelayed(new Runnable() {
+                              @Override public void run() {
+                                  if (!stopped && activity.hasWindowFocus()) reset();
+                              }
+                          }, 3000);
+                          startApp.run();
+                      }
+                  };
+                  handler.postDelayed(pendingStart, START_APP_AT_MS);
+              }
+
+              void onStop() {
+                  stopped = true;
+                  if (pendingStart != null || closing) {
+                      reset();
+                  } else if (launched) {
+                      stopAnimator();
+                      frame(1f);
+                  }
+              }
+
+              void onResume() {
+                  if (pendingStart != null || closing) return;
+                  if (card == null) {
+                      if (savedTile == null) return;
+                      // Launcher bị huỷ lúc đang ở trong app: dựng lại thẻ
+                      screenW = activity.getResources().getDisplayMetrics().widthPixels;
+                      screenH = activity.getResources().getDisplayMetrics().heightPixels;
+                      from.set(savedTile);
+                      build(savedPkg);
+                      launched = true;
+                      stopped = true;
+                  }
+                  if (!launched || !stopped) {
+                      reset();
+                      return;
+                  }
+                  launched = false;
+                  closing = true;
+                  handler.removeCallbacksAndMessages(null);
+                  frame(1f);
+                  final View current = card;
+                  final Runnable shrink = new Runnable() {
+                      @Override public void run() {
+                          animate(1f, 0f, CLOSE_MS, new PathInterpolator(0.2f, 0f, 0f, 1f), new Runnable() {
+                              @Override public void run() {
+                                  reset();
+                              }
+                          });
+                      }
+                  };
+                  // Đợi khung hình đầu tiên được vẽ rồi mới đếm giờ
+                  current.postOnAnimation(new Runnable() {
+                      @Override public void run() {
+                          if (card == current) handler.postDelayed(shrink, CLOSE_WAIT_MS);
+                      }
+                  });
+              }
+
+              private void build(String pkg) {
+                  ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
                   artW = screenW / 4;
                   artH = screenW * 9 / 64;
-
                   GradientDrawable shape = new GradientDrawable();
                   shape.setColor(0xFF15161A);
                   shape.setCornerRadius(24f * activity.getResources().getDisplayMetrics().density);
@@ -110,60 +192,6 @@ jobs:
                   art.setScaleType(ImageView.ScaleType.FIT_CENTER);
                   decor.addView(card, new FrameLayout.LayoutParams(screenW, screenH, Gravity.TOP | Gravity.LEFT));
                   decor.addView(art, new FrameLayout.LayoutParams(artW, artH, Gravity.TOP | Gravity.LEFT));
-
-                  frame(0f);
-                  final View current = card;
-                  current.postOnAnimation(new Runnable() {
-                      @Override public void run() {
-                          if (card == current) {
-                              animate(0f, 1f, OPEN_MS, new PathInterpolator(0.3f, 0f, 0.1f, 1f), null);
-                          }
-                      }
-                  });
-                  pendingStart = new Runnable() {
-                      @Override public void run() {
-                          pendingStart = null;
-                          launched = true;
-                          // Nếu app không che launcher (lỗi, cửa sổ trong suốt) thì tự gỡ thẻ.
-                          handler.postDelayed(new Runnable() {
-                              @Override public void run() {
-                                  if (!stopped) reset();
-                              }
-                          }, 3000);
-                          startApp.run();
-                      }
-                  };
-                  handler.postDelayed(pendingStart, START_APP_AT_MS);
-              }
-
-              void onStop() {
-                  stopped = true;
-                  if (pendingStart != null) {
-                      reset();
-                  } else if (launched) {
-                      stopAnimator();
-                      frame(1f);   // giữ thẻ toàn màn hình để khi quay lại không bị chớp
-                  }
-              }
-
-              void onResume() {
-                  if (card == null || pendingStart != null) return;
-                  if (!launched || !stopped) {
-                      reset();
-                      return;
-                  }
-                  launched = false;
-                  handler.removeCallbacksAndMessages(null);
-                  frame(1f);
-                  handler.postDelayed(new Runnable() {
-                      @Override public void run() {
-                          animate(1f, 0f, CLOSE_MS, new PathInterpolator(0.2f, 0f, 0f, 1f), new Runnable() {
-                              @Override public void run() {
-                                  reset();
-                              }
-                          });
-                      }
-                  }, CLOSE_WAIT_MS);
               }
 
               void cancelPending() {
@@ -175,6 +203,9 @@ jobs:
                   pendingStart = null;
                   launched = false;
                   stopped = false;
+                  closing = false;
+                  savedTile = null;
+                  savedPkg = null;
                   stopAnimator();
                   if (card != null) {
                       ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
@@ -379,4 +410,6 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --latest \
             --title "ColorOS $GITHUB_RUN_NUMBER" \
             --notes "tvOS Launcher (Apache-2.0) + hiệu ứng ColorOS"
+
+
           
